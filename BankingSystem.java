@@ -6,13 +6,13 @@ public class BankingSystem {
         private final String accountId;
         private int balance;
         private int outgoing;  
-        private final Map<Integer, Integer> balanceLog; // timestamp -> balance snapshot
+        private final TreeMap<Integer, Integer> balanceLog; // timestamp -> balance snapshot
 
         public Account(String accountId, int createdAt) {
             this.accountId = accountId;
             this.balance = 0;
             this.outgoing = 0;
-            this.balanceLog = new HashMap<>();
+            this.balanceLog = new TreeMap<>();
             this.balanceLog.put(createdAt, this.balance);
         }
 
@@ -76,7 +76,7 @@ public class BankingSystem {
 
     public static class ScheduledPayment {
         public final String id;
-        public final String accountId;
+        public String accountId;
         public final int amount;
         public final int executeAt;
         public final int createdAt;
@@ -236,6 +236,84 @@ public class BankingSystem {
         return true;
     }
 
+    /*
+      Returns true if merge is successful, otherwise false.
+     
+      Failure cases:
+       - accountId1 equals accountId2
+       - either account does not exist
+     
+      Merge rules:
+       - Balance of accountId2 is added to balance of accountId1
+       - Outgoing of both accounts is combined under accountId1
+       - Balance history (balanceLog) of accountId2 is inherited by accountId1
+       - All pending scheduled payments for accountId2 are reassigned to accountId1
+       - After merge, accountId2 is removed from the system
+       - Past scheduled payments referencing accountId2 must be queryable via accountId1
+     
+      topSpenders should treat the merged account as a single combined account.
+     */
+    public boolean mergeAccounts(int timestamp, String accountId1, String accountId2) {
+        processScheduledPayments(timestamp);
+
+        if (accountId1 == null || accountId2 == null) return false;
+        if (accountId1.equals(accountId2)) return false;
+
+        Account acc1 = accounts.get(accountId1);
+        Account acc2 = accounts.get(accountId2);
+
+        if (acc1 == null || acc2 == null) return false;
+
+        acc1.balance += acc2.balance;
+        acc1.outgoing += acc2.outgoing;
+    
+        // only overwrite if acc1 had no logged entry at this timestamp
+        for (Map.Entry<Integer, Integer> entry : acc2.balanceLog.entrySet()) {
+            acc1.balanceLog.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+
+        //Move all scheduled payments from acc2 → acc1
+        for (List<ScheduledPayment> list : scheduledByTime.values()) {
+            for (ScheduledPayment sp : list) {
+                if (sp.accountId.equals(acc2.accountId) && !sp.executed) {
+                    sp.accountId = acc1.accountId;
+                }
+            }
+        }
+
+        //Update scheduledById lookup as well
+        for (ScheduledPayment sp : scheduledById.values()) {
+            if (sp.accountId.equals(acc2.accountId) && !sp.executed) {
+                sp.accountId = acc1.accountId;
+            }
+        }
+        //Remove acc2
+        accounts.remove(accountId2);
+        return true;
+    }
+
+    /*
+      Returns the account balance for the given accountId at a historical time 'timeAt'.
+     
+      Behavior:
+       - If the account never existed at timeAt, returns null
+       - Returns the balance AFTER all operations at timeAt have been processed
+       - Finds the most recent balanceLog entry <= timeAt
+       - If the account was merged into another account, the merged account inherits the full balance history and must return correct historical balances
+     */
+    public Integer getBalance(int timestamp, String accountId, int timeAt) {
+        processScheduledPayments(timestamp);
+
+        Account acc = accounts.get(accountId);
+        if (acc == null) return null;
+
+        Map.Entry<Integer, Integer> entry = acc.balanceLog.floorEntry(timeAt);
+        if (entry == null) return null;
+        return entry.getValue();
+    }
+
+
+
     // Simple demo
     public static void main(String[] args) {
         BankingSystem bank = new BankingSystem();
@@ -293,6 +371,17 @@ public class BankingSystem {
 
 
         System.out.println("\nTop spenders at 24: " + bank.topSpenders(24, 3));
+
+        System.out.println("\nMerging bob into alice at t=30 => " + bank.mergeAccounts(30, "alice", "bob"));
+
+        System.out.println("alice balance after merge: " + bank.getBalance(31, "alice", 31));
+
+        System.out.println("bob should no longer exist => " + bank.getBalance(31, "bob", 31));
+
+        System.out.println("\nCheck historical balance of bob (inherited by alice):");
+        System.out.println("balance at t=6 (bob deposit 500) => " + bank.getBalance(32, "alice", 6));
+
+        System.out.println("\nTop spenders after merge: "+bank.topSpenders(33, 3));
 
     }
 }
