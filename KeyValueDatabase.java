@@ -6,6 +6,7 @@ import java.util.*;
  * Level 1: Basic operations - Set, Get, Delete
  * Level 2: Scan operations - Scan, ScanByPrefix
  * Level 3: Time-based operations with TTL support
+ * Level 4: Undo and Redo functionality
  */
 public class KeyValueDatabase {
     
@@ -15,6 +16,10 @@ public class KeyValueDatabase {
     // Map: key -> (field -> TreeMap<timestamp, FieldValue>) - for Level 3 (historical state)
     // TreeMap stores timestamp -> FieldValue to enable efficient time-based queries
     private final Map<String, Map<String, TreeMap<Integer, FieldValue>>> fieldHistory;
+    
+    // Level 4: Undo/Redo support
+    private final Stack<DatabaseState> undoStack;
+    private final Stack<DatabaseState> redoStack;
     
     // Helper class to store field value with optional TTL
     private static class FieldValue {
@@ -29,11 +34,74 @@ public class KeyValueDatabase {
         boolean isExpiredAt(int timestamp) {
             return ttlExpiry != null && timestamp > ttlExpiry;
         }
+        
+        // Deep copy constructor
+        FieldValue(FieldValue other) {
+            this.value = other.value;
+            this.ttlExpiry = other.ttlExpiry;
+        }
+    }
+    
+    // Helper class to store database state snapshot for undo/redo
+    private static class DatabaseState {
+        final Map<String, Map<String, String>> databaseSnapshot;
+        final Map<String, Map<String, TreeMap<Integer, FieldValue>>> historySnapshot;
+        
+        DatabaseState(Map<String, Map<String, String>> db, 
+                     Map<String, Map<String, TreeMap<Integer, FieldValue>>> hist) {
+            // Deep copy database
+            this.databaseSnapshot = deepCopyDatabase(db);
+            // Deep copy history
+            this.historySnapshot = deepCopyHistory(hist);
+        }
+        
+        private static Map<String, Map<String, String>> deepCopyDatabase(
+                Map<String, Map<String, String>> original) {
+            Map<String, Map<String, String>> copy = new HashMap<>();
+            for (Map.Entry<String, Map<String, String>> entry : original.entrySet()) {
+                copy.put(entry.getKey(), new HashMap<>(entry.getValue()));
+            }
+            return copy;
+        }
+        
+        private static Map<String, Map<String, TreeMap<Integer, FieldValue>>> deepCopyHistory(
+                Map<String, Map<String, TreeMap<Integer, FieldValue>>> original) {
+            Map<String, Map<String, TreeMap<Integer, FieldValue>>> copy = new HashMap<>();
+            for (Map.Entry<String, Map<String, TreeMap<Integer, FieldValue>>> keyEntry : original.entrySet()) {
+                Map<String, TreeMap<Integer, FieldValue>> fieldMap = new HashMap<>();
+                for (Map.Entry<String, TreeMap<Integer, FieldValue>> fieldEntry : keyEntry.getValue().entrySet()) {
+                    TreeMap<Integer, FieldValue> timeline = new TreeMap<>();
+                    for (Map.Entry<Integer, FieldValue> timeEntry : fieldEntry.getValue().entrySet()) {
+                        timeline.put(timeEntry.getKey(), new FieldValue(timeEntry.getValue()));
+                    }
+                    fieldMap.put(fieldEntry.getKey(), timeline);
+                }
+                copy.put(keyEntry.getKey(), fieldMap);
+            }
+            return copy;
+        }
     }
     
     public KeyValueDatabase() {
         this.database = new HashMap<>();
         this.fieldHistory = new HashMap<>();
+        this.undoStack = new Stack<>();
+        this.redoStack = new Stack<>();
+    }
+    
+    // Helper method to save current state for undo
+    private void saveStateForUndo() {
+        undoStack.push(new DatabaseState(database, fieldHistory));
+        // Clear redo stack when new operation is performed
+        redoStack.clear();
+    }
+    
+    // Helper method to restore state
+    private void restoreState(DatabaseState state) {
+        database.clear();
+        database.putAll(state.databaseSnapshot);
+        fieldHistory.clear();
+        fieldHistory.putAll(state.historySnapshot);
     }
     
     /**
@@ -51,6 +119,7 @@ public class KeyValueDatabase {
             throw new IllegalArgumentException("key, field, and value cannot be null");
         }
         
+        saveStateForUndo();
         database.computeIfAbsent(key, k -> new HashMap<>()).put(field, value);
     }
     
@@ -95,6 +164,11 @@ public class KeyValueDatabase {
             return false;
         }
         
+        if (!record.containsKey(field)) {
+            return false;
+        }
+        
+        saveStateForUndo();
         String removed = record.remove(field);
         return removed != null;
     }
@@ -221,6 +295,8 @@ public class KeyValueDatabase {
             return new ArrayList<>();
         }
         
+        saveStateForUndo();
+        
         // Update current database (Level 1 & 2)
         database.computeIfAbsent(key, k -> new HashMap<>()).put(field, value);
         
@@ -253,6 +329,8 @@ public class KeyValueDatabase {
         if (key == null || field == null || value == null) {
             return new ArrayList<>();
         }
+        
+        saveStateForUndo();
         
         // Update current database if not expired
         if (timestamp + ttl >= timestamp) { // Valid TTL
@@ -306,8 +384,11 @@ public class KeyValueDatabase {
             return false; // Already expired
         }
         
+        saveStateForUndo();
+        
         // Mark as deleted by setting a deletion marker (or remove from current database)
         database.computeIfAbsent(key, k -> new HashMap<>()).remove(field);
+        
         // Store deletion marker in history
         fieldTimeline.put(timestamp, new FieldValue(null, null)); // null value indicates deletion
         
@@ -427,6 +508,48 @@ public class KeyValueDatabase {
         return result;
     }
     
+    /**
+     * Level 4: Undo operation
+     * Restores the database to the previous state before the last operation.
+     * 
+     * @return true if undo was successful, false if there's nothing to undo
+     */
+    public boolean undo() {
+        if (undoStack.isEmpty()) {
+            return false;
+        }
+        
+        // Save current state to redo stack
+        redoStack.push(new DatabaseState(database, fieldHistory));
+        
+        // Restore previous state
+        DatabaseState previousState = undoStack.pop();
+        restoreState(previousState);
+        
+        return true;
+    }
+    
+    /**
+     * Level 4: Redo operation
+     * Restores the database to the state after the last undo operation.
+     * 
+     * @return true if redo was successful, false if there's nothing to redo
+     */
+    public boolean redo() {
+        if (redoStack.isEmpty()) {
+            return false;
+        }
+        
+        // Save current state to undo stack
+        undoStack.push(new DatabaseState(database, fieldHistory));
+        
+        // Restore next state
+        DatabaseState nextState = redoStack.pop();
+        restoreState(nextState);
+        
+        return true;
+    }
+    
     // Test/demo method
     public static void main(String[] args) {
         KeyValueDatabase db = new KeyValueDatabase();
@@ -523,6 +646,43 @@ public class KeyValueDatabase {
         System.out.println("deleteAt(user1, email, 50): " + db3.deleteAt("user1", "email", 50)); // Should print: true
         System.out.println("getAt(user1, email, 55): " + db3.getAt("user1", "email", 55)); // Should print: null (deleted)
         System.out.println("getAt(user1, email, 45): " + db3.getAt("user1", "email", 45)); // Should print: alice@example.com (before deletion)
+        
+        // Test Level 4 operations
+        System.out.println("\n=== Level 4 Tests ===");
+        
+        KeyValueDatabase db4 = new KeyValueDatabase();
+        
+        db4.set("user1", "name", "Alice");
+        db4.set("user1", "email", "alice@example.com");
+        System.out.println("After setting name and email:");
+        System.out.println("  get(user1, name): " + db4.get("user1", "name"));
+        System.out.println("  get(user1, email): " + db4.get("user1", "email"));
+        
+        // Test Undo
+        System.out.println("\nUndo last operation (delete email):");
+        boolean undoResult = db4.undo();
+        System.out.println("  undo(): " + undoResult);
+        System.out.println("  get(user1, name): " + db4.get("user1", "name"));
+        System.out.println("  get(user1, email): " + db4.get("user1", "email"));
+        
+        // Test Redo
+        System.out.println("\nRedo (restore email):");
+        boolean redoResult = db4.redo();
+        System.out.println("  redo(): " + redoResult);
+        System.out.println("  get(user1, name): " + db4.get("user1", "name"));
+        System.out.println("  get(user1, email): " + db4.get("user1", "email"));
+        
+        // Test multiple undos
+        System.out.println("\nUndo again (remove email):");
+        db4.undo();
+        System.out.println("  get(user1, email): " + db4.get("user1", "email"));
+        
+        System.out.println("\nUndo again (remove name):");
+        db4.undo();
+        System.out.println("  get(user1, name): " + db4.get("user1", "name"));
+        
+        System.out.println("\nTry undo when nothing to undo:");
+        System.out.println("  undo(): " + db4.undo());
     }
 }
 
