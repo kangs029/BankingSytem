@@ -73,13 +73,38 @@ public class BankingSystem {
             }
         }
     }
+
+    public static class ScheduledPayment {
+        public final String id;
+        public final String accountId;
+        public final int amount;
+        public final int executeAt;
+        public final int createdAt;
+        public boolean cancelled;
+        public boolean executed;
+
+        public ScheduledPayment(String id, String accountId, int amount, int executeAt, int createdAt) {
+            this.id = id;
+            this.accountId = accountId;
+            this.amount = amount;
+            this.executeAt = executeAt;
+            this.createdAt = createdAt;
+            this.cancelled = false;
+            this.executed = false;
+        }
+    }
   
     private final Map<String, Account> accounts = new HashMap<>();
+
+    private final TreeMap<Integer, List<ScheduledPayment>> scheduledByTime = new TreeMap<>(); //execution time -> schedulaedPayment
+    private final Map<String, ScheduledPayment> scheduledById = new HashMap<>(); // lookup by payment id
+    private int paymentId = 1;
 
     /**
      * Create account with balance 0. Returns true if created, false if already exists.
      */
     public boolean createAccount(int timestamp, String accountId) {
+        processScheduledPayments(timestamp);
         if (accountId == null) return false;
         if (accounts.containsKey(accountId)) return false;
 
@@ -92,6 +117,7 @@ public class BankingSystem {
      * Deposit amount into account. Returns new balance or null if account missing.
      */
     public Integer deposit(int timestamp, String accountId, int amount) {
+        processScheduledPayments(timestamp);
         if (accountId == null || amount < 0) return null;
         if(!accounts.containsKey(accountId)) return null;
 
@@ -106,6 +132,7 @@ public class BankingSystem {
      * Transfer amount from source to target. Returns new source balance or null on failure.
      */
     public Integer transfer(int timestamp, String sourceId, String targetId, int amount) {
+        processScheduledPayments(timestamp);
         if (sourceId == null || targetId == null) return null;
         if (sourceId.equals(targetId)) return null;
         if (amount < 0) return null;
@@ -125,6 +152,7 @@ public class BankingSystem {
      * If less than n accounts exist, return all.
      */
     public List<String> topSpenders(int timestamp, int n) {
+        processScheduledPayments(timestamp);
         List<AccountSummary> summaries = new ArrayList<>();
         for (Account a : accounts.values()) {
             summaries.add(new AccountSummary(a.getAccountId(), a.getOutgoing()));
@@ -138,6 +166,74 @@ public class BankingSystem {
             result.add(summaries.get(i).toString());
         }
         return result;
+    }
+    /**
+        -> Schedule a payment to be performed at timestamp + delay.
+        -> Returns "payment<N>" or null if account doesn't exist.
+
+        IMPORTANT: 
+        ->Successful payments should be considered outgoing transactions and include in TopSpenders operation.
+        ->Scheduled payments should be processed before any other transactions at the given timestamp.
+        ->If an account needs to perform several scheduled payments simultaneously,they should be processed in order of creation
+         - e.g., "payment1"should be processed before "payment2"
+     */
+    public Optional<String> schedulePayment(int timestamp, String accountId, int amount, int delay) {
+        processScheduledPayments(timestamp);
+
+        if (accountId == null || amount < 0 || delay < 0) return null;
+        Account a = accounts.get(accountId);
+        if (a == null) return null;
+
+        String pid = "payment" + paymentId++;
+        int executeAt = timestamp + delay;
+        ScheduledPayment sp = new ScheduledPayment(pid, accountId, amount, executeAt, timestamp);
+
+        //sorted by i)secheuledtimeStamp since treeMap else ii)by creationid since pid is incremeting
+        scheduledByTime.computeIfAbsent(executeAt, k -> new ArrayList<>()).add(sp);
+        scheduledById.put(pid, sp);
+        return  Optional.of(pid);
+    }
+
+    private void processScheduledPayments(int currentTimestamp) {
+        List<ScheduledPayment> list = scheduledByTime.get(currentTimestamp);
+        if (list == null || list.isEmpty()) return;
+
+        for (ScheduledPayment sp : list) {
+            if (sp.executed) continue; 
+            if (sp.cancelled) {
+                sp.executed = true;
+                continue;
+            }
+            Account acc = accounts.get(sp.accountId);
+            if(acc==null){
+                sp.executed = true;
+                continue;
+            } 
+            acc.withdraw(currentTimestamp, sp.amount);
+            sp.executed = true;
+        }
+        // All processed for currentTimeStamp -> remove from map
+        scheduledByTime.remove(currentTimestamp);
+    }
+
+    /**
+       ->Cancel a scheduled payment. Returns true if canceled successfully.
+       ->Returns false if payment doesn't exist, already cancelled or executed, or accountId mismatches.
+     
+        Note:
+        -> scheduled payments at timestamp T are processed before any CancelPayment with timestamp T,
+     */
+    public boolean cancelPayment(int timestamp, String accountId, String cancelPaymentId) {
+        processScheduledPayments(timestamp);
+
+        ScheduledPayment sp = scheduledById.get(cancelPaymentId);
+        if (sp == null) return false;
+        if (sp.executed) return false;
+        if (sp.cancelled) return false;
+        if (!sp.accountId.equals(accountId)) return false;
+
+        sp.cancelled = true;
+        return true;
     }
 
     // Simple demo
@@ -162,6 +258,41 @@ public class BankingSystem {
         System.out.println(bank.transfer(14, "bob", "bob", 100));  //src and target same account
 
         System.out.println(bank.topSpenders(15,2));
+
+        Optional<String> p1 = bank.schedulePayment(16, "alice", 200, 5);
+        System.out.println("schedulePayment for alice at 21 -> " + p1);
+
+        Optional<String> p2 = bank.schedulePayment(17, "bob", 300, 6);
+        System.out.println("schedulePayment for alice at 23 -> " + p2);
+
+        Optional<String> p3 = bank.schedulePayment(18, "alice", 100, 3);
+        System.out.println("schedulePayment for alice at 21 -> " + p3);
+
+        Optional<String> p4 = bank.schedulePayment(19, "carol", 150, 1);
+        System.out.println("schedulePayment for carol at 20 -> " + p4);
+
+        Optional<String> pX = bank.schedulePayment(20, "dave", 50, 1);
+        System.out.println("schedulePayment for dave -> " + pX + " (account doesn't exist)");
+
+        boolean cancelP2Before = bank.cancelPayment(21, "bob", p2.get());
+        System.out.println("cancelPayment(21, bob, p2) -> " + cancelP2Before + " (expected true)");
+
+        // Scheduled payments at 20 are executed BEFORE this deposit.
+        System.out.println("deposit(20, alice, 0) -> " + bank.deposit(20, "alice", 10));
+
+        // should be false (processed before Cancel)
+        boolean cancelP4AtExec = bank.cancelPayment(20, "carol", p4.get());
+        System.out.println("cancelPayment(20, carol, p4) -> " + cancelP4AtExec + " (expected false if p4 already executed)");
+
+        // should be processed in creation order:p1 executes before p3
+        System.out.println("deposit(21, alice, 0) -> " + bank.deposit(21, "alice", 0));
+
+        //try cancelling p1 after it's executed -> should be false
+        boolean cancelP1After = p1.isPresent() && bank.cancelPayment(22, "alice", p1.get());
+        System.out.println("cancelPayment(22, alice, p1) -> " + cancelP1After + " (expected false, already executed)");
+
+
+        System.out.println("\nTop spenders at 24: " + bank.topSpenders(24, 3));
 
     }
 }
