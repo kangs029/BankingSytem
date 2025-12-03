@@ -5,11 +5,13 @@ public class BankingSystem {
     public static class Account {
         private final String accountId;
         private int balance;
+        private int outgoing;  
         private final Map<Integer, Integer> balanceLog; // timestamp -> balance snapshot
 
         public Account(String accountId, int createdAt) {
             this.accountId = accountId;
             this.balance = 0;
+            this.outgoing = 0;
             this.balanceLog = new HashMap<>();
             this.balanceLog.put(createdAt, this.balance);
         }
@@ -19,6 +21,9 @@ public class BankingSystem {
         }
         public int getBalance() {
              return balance; 
+        }
+        public int getOutgoing() {
+            return outgoing; 
         }
 
         public void deposit(int timestamp, int amount) {
@@ -31,12 +36,43 @@ public class BankingSystem {
             if (amount < 0) throw new IllegalArgumentException("amount must be non-negative");
             if (this.balance < amount) return false;
             this.balance -= amount;
+            this.outgoing += amount;
             this.balanceLog.put(timestamp, this.balance);
             return true;
         }
     }
 
+    public static class AccountSummary{
+        final String accountId;
+        final long outgoing;
 
+        public AccountSummary(String accountId, int outgoing) {
+            this.accountId = accountId;
+            this.outgoing = outgoing;
+        }
+        @Override
+        public String toString() {
+            return accountId + "(" + outgoing + ")";
+        }
+    }
+    /*
+    Comparator to sort AccountSummary:
+        - Primary: outgoing desc
+        - Secondary: accountId asc (alphabetical)
+     */ 
+    public static class topSpendersComparator implements Comparator<AccountSummary>{
+
+        @Override
+        public int compare(AccountSummary acc1, AccountSummary acc2) {
+            if(acc1.outgoing>acc2.outgoing){
+                return -1;
+            }else if(acc1.outgoing<acc2.outgoing){
+                return 1;
+            }else{
+                return acc1.accountId.compareTo(acc2.accountId);
+            }
+        }
+    }
   
     private final Map<String, Account> accounts = new HashMap<>();
 
@@ -84,6 +120,26 @@ public class BankingSystem {
         return src.getBalance();
     }
 
+       /**
+     * Returns top n spenders formatted as "<accountId>(<outgoing>)".
+     * If less than n accounts exist, return all.
+     */
+    public List<String> topSpenders(int timestamp, int n) {
+        List<AccountSummary> summaries = new ArrayList<>();
+        for (Account a : accounts.values()) {
+            summaries.add(new AccountSummary(a.getAccountId(), a.getOutgoing()));
+        }
+
+        summaries.sort(new topSpendersComparator());
+
+        List<String> result = new ArrayList<>();
+        int limit = Math.min(n, summaries.size());
+        for (int i = 0; i < limit; i++) {
+            result.add(summaries.get(i).toString());
+        }
+        return result;
+    }
+
     // Simple demo
     public static void main(String[] args) {
         BankingSystem bank = new BankingSystem();
@@ -102,8 +158,10 @@ public class BankingSystem {
         System.out.println(bank.transfer(10, "alice", "carol", 200));
         System.out.println(bank.transfer(11, "bob", "carol", 100));  
         System.out.println(bank.transfer(12, "bob", "shyam", 100)); //acc doesn't exits
-        System.out.println(bank.transfer(11, "bob", "carol", 800));  //src amount is less
-        System.out.println(bank.transfer(11, "bob", "bob", 100));  //src and target same account
+        System.out.println(bank.transfer(13, "bob", "carol", 800));  //src amount is less
+        System.out.println(bank.transfer(14, "bob", "bob", 100));  //src and target same account
+
+        System.out.println(bank.topSpenders(15,2));
 
     }
 }
